@@ -187,6 +187,7 @@ test('Lark bot calls pin the chosen profile, and a fast event is buffered from t
   writeFileSync(binary, `#!/bin/sh
 printf '%s\n' '[event] ready event_key=card.action.trigger' >&2
 printf '%s\n' '{"event_id":"arrival-before-send"}'
+cat >/dev/null
 `, { mode: 0o700 });
   const lark = makeThreadLark(config, binary, async (executable, args, body) => {
     assert.equal(executable, binary);
@@ -204,9 +205,10 @@ printf '%s\n' '{"event_id":"arrival-before-send"}'
   assert.deepEqual(await lark.send(card, 'single-key'), { messageId: 'om_card', chatId: config.larkChatId });
   assert.deepEqual(calls[1].args.slice(-6), ['--msg-type', 'interactive', '--content', '-', '--idempotency-key', 'single-key']);
   assert.equal(JSON.parse(calls[1].body).schema, '2.0');
-  const received = [];
-  for await (const event of listener.events()) received.push(event.event_id);
-  assert.deepEqual(received, ['arrival-before-send']);
+  const events = listener.events();
+  assert.equal((await events.next()).value.event_id, 'arrival-before-send');
+  await listener.stop();
+  assert.equal((await events.next()).done, true);
   await lark.showReceipt('om_card', card);
   assert.deepEqual(JSON.parse(calls[2].body), { content: JSON.stringify(card) });
 });

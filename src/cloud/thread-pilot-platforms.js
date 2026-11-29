@@ -74,11 +74,15 @@ export function makeThreadLark(config, binary = 'lark-cli', call = runLark) {
     },
     listen() {
       const fields = '{type,event_id,operator_id,chat_id,message_id,action_tag,action_value}';
-      const child = spawn(binary, [...profile, 'event', 'consume', larkEvent, '--as', 'bot', '--timeout', '3m', '--jq', fields],
-        { stdio: ['ignore', 'pipe', 'pipe'], shell: false, windowsHide: true });
+      const child = spawn(binary, [...profile, 'event', 'consume', larkEvent, '--as', 'bot', '--jq', fields],
+        { stdio: ['pipe', 'pipe', 'pipe'], shell: false, windowsHide: true });
       const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
       const stream = lines[Symbol.asyncIterator]();
       const diagnostics = createInterface({ input: child.stderr, crlfDelay: Infinity });
+      // Closing stdin reaches the Lark CLI binary even when it runs through
+      // the npm launcher. A signal sent to the launcher only may orphan it.
+      child.stdin.on('error', () => {});
+      const endListener = () => child.stdin.end();
       let isReady = false;
       let dropped = false;
       let markReady;
@@ -87,7 +91,8 @@ export function makeThreadLark(config, binary = 'lark-cli', call = runLark) {
         child.once('error', () => {});
         child.once('close', (code) => { markReady(false); resolve(code); });
       });
-      const timeout = setTimeout(() => markReady(false), 20_000);
+      const startupTimeout = setTimeout(() => markReady(false), 20_000);
+      const listenTimeout = setTimeout(endListener, 180_000);
       diagnostics.on('line', (line) => {
         if (line.trim() === `[event] ready event_key=${larkEvent}`) {
           isReady = true;
@@ -99,7 +104,7 @@ export function makeThreadLark(config, binary = 'lark-cli', call = runLark) {
       return {
         async ready() {
           const ok = await ready;
-          clearTimeout(timeout);
+          clearTimeout(startupTimeout);
           if (!ok) throw new Error('Lark 回调监听未就绪，请核对同一应用的长连接与回调设置。');
         },
         async *events() {
@@ -113,8 +118,9 @@ export function makeThreadLark(config, binary = 'lark-cli', call = runLark) {
           }
         },
         async stop() {
-          clearTimeout(timeout);
-          child.kill('SIGTERM');
+          clearTimeout(startupTimeout);
+          clearTimeout(listenTimeout);
+          endListener();
           await closed;
           lines.close();
           diagnostics.close();
