@@ -59,7 +59,8 @@ function canAnswer(card, settings) {
 // event, authorize the recipient, and set the delivery mode before rendering it.
 export function renderQuestionCard(card, settings) {
   if (settings.mode !== 'answer' && settings.mode !== 'link') return null;
-  if (card?.type !== 'question:ask' || card.version !== PREVIEW_SCHEMA || card.status !== 'open') return null;
+  const isThreadPoll = settings.threadPoll === true && card?.type === 'thread:poll';
+  if ((!isThreadPoll && card?.type !== 'question:ask') || card.version !== PREVIEW_SCHEMA || card.status !== 'open') return null;
   if (!isText(card.recipientId) || !isText(card.title) || !isRaftLink(card.originalUrl, settings.raftOrigin)) return null;
   if (!Array.isArray(card.questions) || card.questions.length === 0 || !card.questions.every(isQuestion)) return null;
   if (new Set(card.questions.map((question) => question.id)).size !== card.questions.length) return null;
@@ -87,8 +88,9 @@ export function renderQuestionCard(card, settings) {
   }
 
   if (isText(card.expiresAt)) elements.push(paragraph(`截止时间 · ${card.expiresAt}`));
+  if (isThreadPoll && !answerable) return null;
   if (!answerable) elements.push(paragraph('请在 Raft 原卡作答。'));
-  elements.push(button('打开 Raft 原卡', { type: 'open_url', default_url: card.originalUrl }));
+  elements.push(button(isThreadPoll ? '查看 Raft 原讨论' : '打开 Raft 原卡', { type: 'open_url', default_url: card.originalUrl }));
 
   return {
     mode: answerable ? 'answer' : 'link',
@@ -101,11 +103,11 @@ export function renderQuestionCard(card, settings) {
   };
 }
 
-export function showAnsweredCard(card, optionIndex) {
+export function showAnsweredCard(card, optionIndex, label = '已在 Raft 作答') {
   const isChoice = (element) => element.behaviors?.[0]?.type === 'callback';
   const selected = card.body.elements.filter(isChoice)[optionIndex]?.text.content;
   const elements = card.body.elements.filter((element) => !isChoice(element));
-  const status = selected ? `已在 Raft 作答 · ${selected}` : '已在 Raft 作答';
+  const status = selected ? `${label} · ${selected}` : label;
   elements.splice(-1, 0, paragraph(status));
   return { ...card, body: { ...card.body, elements } };
 }

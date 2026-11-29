@@ -6,6 +6,7 @@
 | 让 Codex 或其他 Agent 引导配置 | [项目 Skill](../skills/raft-lark-bridge/SKILL.md) |
 | 理解本地、云端和审批的分工 | [架构与场景](architecture.md) |
 | 准备 Raft App、飞书机器人与云端部署 | [云端设置](cloud-setup.md) · [用户视角预演](cloud-setup-rehearsal.md) |
+| 在飞书单选后向 Raft 原讨论回件 | [单卡试点配置与验收](../specs/cloud-question-cards/thread-poll-pilot.md) |
 | 开发 feature、启用 CodeGraph 或提交评审 | [贡献指南](../CONTRIBUTING.md) |
 | 评审云端问题卡的需求、协议或验证结果 | [功能 spec](../specs/cloud-question-cards/spec.md) · [卡片盘点](../specs/cloud-question-cards/card-types.md) · [协议](../specs/cloud-question-cards/protocol.md) · [验收](../specs/cloud-question-cards/verification.md) |
 | 了解普通私信、个人 @ 与原会话回复 | [个人消息 spec](../specs/personal-messages/spec.md) |
