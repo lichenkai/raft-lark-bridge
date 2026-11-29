@@ -55,6 +55,7 @@ export class ThreadPilot {
     try {
       this.#db.exec(`
         PRAGMA busy_timeout = 5000;
+        BEGIN IMMEDIATE;
         CREATE TABLE IF NOT EXISTS thread_pilot (
           slot INTEGER PRIMARY KEY CHECK (slot = 1),
           binding_hash TEXT NOT NULL,
@@ -62,13 +63,24 @@ export class ThreadPilot {
           delivery_started INTEGER,
           message_id TEXT,
           choice INTEGER,
+          send_started INTEGER NOT NULL DEFAULT 0 CHECK (send_started IN (0, 1)),
           receipt_id TEXT
         ) STRICT;
       `);
+      const columns = this.#db.prepare('PRAGMA table_info(thread_pilot)').all();
+      if (!columns.some(({ name }) => name === 'send_started')) {
+        // An older pilot couldn't tell us whether a saved choice was sent.
+        // Preserve the original read-only recovery behavior for those rows.
+        this.#db.exec(`
+          ALTER TABLE thread_pilot ADD COLUMN send_started INTEGER NOT NULL DEFAULT 0 CHECK (send_started IN (0, 1));
+          UPDATE thread_pilot SET send_started = 1 WHERE choice IS NOT NULL;
+        `);
+      }
       const binding = hash(config);
       this.#db.prepare('INSERT OR IGNORE INTO thread_pilot(slot, binding_hash, delivery_id) VALUES (1, ?, ?)')
         .run(binding, randomUUID());
       if (this.#get().binding_hash !== binding) throw new Error('这个目录已绑定另一张试点卡或身份。');
+      this.#db.exec('COMMIT');
     } catch (error) {
       this.close();
       throw error;
@@ -99,7 +111,8 @@ export class ThreadPilot {
       ...common, state: 'confirmed', option: row.choice, receiptId: row.receipt_id,
       card: showAnsweredCard(this.#card(row), row.choice, '已回到 Raft 讨论'),
     };
-    return { ...common, state: row.choice !== null ? 'pending' : row.message_id ? 'delivered' : 'not_delivered' };
+    if (row.choice !== null) return { ...common, state: row.send_started ? 'pending' : 'awaiting_send' };
+    return { ...common, state: row.message_id ? 'delivered' : 'not_delivered' };
   }
 
   async deliver() {
@@ -132,24 +145,33 @@ export class ThreadPilot {
     const option = action?.option;
     if (action?.deliveryId !== row.delivery_id || !Number.isSafeInteger(option) ||
       !Object.hasOwn(this.#config.options, option)) return { state: 'ignored' };
-    if (row.choice !== null) return this.reconcile();
-    if (this.#clock() - row.delivery_started >= pilotLifetimeMs) return { state: 'expired' };
+    if (row.choice === null) {
+      if (this.#clock() - row.delivery_started >= pilotLifetimeMs) return { state: 'expired' };
+      this.#db.prepare('UPDATE thread_pilot SET choice = ? WHERE slot = 1 AND choice IS NULL').run(option);
+    }
+    return this.resume();
+  }
 
-    // Persist the winning button before any Raft call. No other process or
-    // duplicate event may send after this claim, even if the response is lost.
-    const claim = this.#db.prepare('UPDATE thread_pilot SET choice = ? WHERE slot = 1 AND choice IS NULL').run(option);
-    if (!claim.changes) return this.reconcile();
+  async resume() {
+    const row = this.#get();
+    if (row.choice === null || row.receipt_id) return this.#view(row);
+    if (row.send_started) return this.reconcile();
+
     const safeLabel = (text) => text.replaceAll('@', '＠').replaceAll('#', '＃');
-    const content = `飞书作答 · ${safeLabel(this.#config.respondentName)}选择 ${safeLabel(this.#config.options[option])}\n`
+    const content = `飞书作答 · ${safeLabel(this.#config.respondentName)}选择 ${safeLabel(this.#config.options[row.choice])}\n`
       + `试点问题 · ${safeLabel(this.#config.question)}\n`
       + `试点编号 · ${row.delivery_id}`;
-    const result = await this.#receipt(() => this.#raft.post({ ...this.#request(row), content }));
+    // Claim the outbound request only after the preflight read succeeds.
+    const beforeSend = () => this.#db.prepare(
+      'UPDATE thread_pilot SET send_started = 1 WHERE slot = 1 AND send_started = 0',
+    ).run().changes === 1;
+    const result = await this.#receipt(() => this.#raft.post({ ...this.#request(row), content, beforeSend }));
     return result.state === 'pending' ? this.reconcile() : result;
   }
 
   async reconcile() {
     const row = this.#get();
-    if (row.choice === null || row.receipt_id) return this.#view(row);
+    if (!row.send_started || row.receipt_id) return this.#view(row);
     return this.#receipt(() => this.#raft.reconcile(this.#request(row)));
   }
 

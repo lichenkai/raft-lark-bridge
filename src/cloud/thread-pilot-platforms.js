@@ -36,10 +36,10 @@ export function makeThreadRaft(config, credential, fetcher = fetch) {
         throw new Error('Raft 应用读不到该频道的原讨论。');
       }
     },
-    async post({ target, idempotencyKey, content }) {
+    async post({ target, idempotencyKey, content, beforeSend }) {
       if (target !== config.raftTarget) throw new Error('Raft 目标与试点配置不符。');
       const page = await agent.messages.read({ target, limit: 20 });
-      if (!page.ok || page.data.target !== target) return null;
+      if (!page.ok || page.data.target !== target || !beforeSend()) return null;
       const seen = page.data.modelSeenUpToSeq;
       const reply = await api.messages.sendV2({ target, idempotencyKey, content, mentions: [],
         ...(seen === null ? {} : { seenUpToSeq: seen }), freshnessContextMode: 'withheld' });

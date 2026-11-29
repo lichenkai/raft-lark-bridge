@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { ThreadPilot, validateThreadPilot } from '../src/cloud/thread-pilot.js';
 import { makeThreadLark, makeThreadRaft } from '../src/cloud/thread-pilot-platforms.js';
 
@@ -23,6 +24,7 @@ function fixture(t, options) {
   const reads = [];
   const larkSends = [];
   let result = null;
+  let threadReadable = !options?.historyUnavailable;
   let pilot;
   const adapters = {
     lark: {
@@ -32,7 +34,10 @@ function fixture(t, options) {
       },
     },
     raft: {
-      async post(request) {
+      async post({ beforeSend, ...request }) {
+        if (!threadReadable) return null;
+        await Promise.resolve();
+        if (!beforeSend?.()) return null;
         sends.push(request);
         if (options?.responseLost) throw Error('response lost');
         return receiptId;
@@ -59,7 +64,8 @@ function fixture(t, options) {
       ...overrides,
     };
   }
-  return { open, callback, sends, reads, larkSends, adapters, setResult(value) { result = value; } };
+  return { open, path, callback, sends, reads, larkSends, adapters,
+    restoreThread() { threadReadable = true; }, setResult(value) { result = value; } };
 }
 
 test('renders a pilot card and confirms one app-signed response in the bound original thread', async (t) => {
@@ -110,6 +116,44 @@ test('response loss keeps first answer and recovers by the same id without anoth
   assert.throws(() => f.open({ ...settings, larkOpenId: 'ou_other' }), /已绑定/);
 });
 
+
+test('an unavailable original thread preserves the first answer and resumes the unsent post', async (t) => {
+  const f = fixture(t, { historyUnavailable: true });
+  const pilot = f.open();
+  const sent = await pilot.deliver();
+  assert.equal((await pilot.click(f.callback(sent.deliveryId, 0))).state, 'awaiting_send');
+  assert.equal(f.sends.length, 0);
+  assert.equal(f.reads.length, 0);
+  const restarted = f.open();
+  assert.equal((await restarted.reconcile()).state, 'awaiting_send');
+  assert.equal(f.reads.length, 0);
+  f.restoreThread();
+  const [result] = await Promise.all([restarted.resume(), restarted.click(f.callback(sent.deliveryId, 1))]);
+  assert.equal(result.receiptId, receiptId);
+  assert.equal(result.option, 0);
+  assert.equal(f.sends.length, 1);
+  assert.equal(f.sends[0].idempotencyKey, sent.deliveryId);
+  assert.equal((await restarted.click(f.callback(sent.deliveryId, 1))).option, 0);
+  assert.equal(f.sends.length, 1);
+});
+
+test('pilot databases from the old version mark previously selected answers as uncertain', async (t) => {
+  const f = fixture(t);
+  const pilot = f.open();
+  const sent = await pilot.deliver();
+  const old = new DatabaseSync(f.path);
+  old.prepare('UPDATE thread_pilot SET choice = 0 WHERE slot = 1').run();
+  const columns = old.prepare('PRAGMA table_info(thread_pilot)').all();
+  if (columns.some(({ name }) => name === 'send_started')) {
+    old.exec('ALTER TABLE thread_pilot DROP COLUMN send_started');
+  }
+  old.close();
+  const result = await f.open().resume();
+  assert.equal(result.state, 'pending');
+  assert.equal(f.sends.length, 0);
+  assert.deepEqual(f.reads, [{ target: settings.raftTarget, idempotencyKey: sent.deliveryId }]);
+});
+
 test('invalid targets cannot be configured and mismatched Lark send receipt cannot be attributed', async (t) => {
   assert.throws(() => validateThreadPilot({ ...settings, raftTarget: '#example:#31' }), /讨论/);
   assert.throws(() => validateThreadPilot({ ...settings, raftTarget: '#example:bbbbbbbb' }), /讨论/);
@@ -128,6 +172,7 @@ test('Raft SDK uses exact thread and same v2 endpoint for submit and read-only r
   const calls = [];
   let joined = true;
   let sendAccepted = true;
+  let historyAvailable = true;
   const adapter = makeThreadRaft(config, 'sk_agent_synthetic', async (input, request) => {
     const url = new URL(input);
     assert.equal(url.origin, 'https://api.raft.build');
@@ -147,6 +192,7 @@ test('Raft SDK uses exact thread and same v2 endpoint for submit and read-only r
         return Response.json({ message: { id: config.rootId, channel_type: 'joint', channel_name: 'example' } });
       case '/internal/agent-api/history':
         assert.equal(url.searchParams.get('channel'), config.raftTarget);
+        if (!historyAvailable) return Response.json({ error: 'history unavailable' }, { status: 503 });
         return Response.json({ target: config.raftTarget, messages: [], has_more: false, has_older: false, has_newer: false, model_seen_up_to_seq: 30 });
       case '/internal/agent-api/v2/send': {
         const body = JSON.parse(request.body);
@@ -166,9 +212,17 @@ test('Raft SDK uses exact thread and same v2 endpoint for submit and read-only r
   await assert.rejects(adapter.verify(), /尚未加入/);
   assert.equal(calls.length, 0);
   const request = { target: config.raftTarget, idempotencyKey: 'same-id' };
-  assert.equal(await adapter.post({ ...request, content: 'synthetic choice' }), receiptId);
+  let beforeSendCalls = 0;
+  const beforeSend = () => ++beforeSendCalls > 0;
+  historyAvailable = false;
+  assert.equal(await adapter.post({ ...request, content: 'synthetic choice', beforeSend }), null);
+  assert.equal(beforeSendCalls, 0);
+  historyAvailable = true;
+  assert.equal(await adapter.post({ ...request, content: 'synthetic choice', beforeSend }), receiptId);
+  assert.equal(beforeSendCalls, 1);
   sendAccepted = false;
-  assert.equal(await adapter.post({ ...request, content: 'synthetic choice' }), null);
+  assert.equal(await adapter.post({ ...request, content: 'synthetic choice', beforeSend }), null);
+  assert.equal(beforeSendCalls, 2);
   assert.equal(await adapter.reconcile(request), receiptId);
   assert.deepEqual(calls[0], { ...request, content: 'synthetic choice', mentions: [], seenUpToSeq: 30,
     freshnessContextMode: 'withheld' });

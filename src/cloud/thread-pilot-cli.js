@@ -58,6 +58,8 @@ async function show(view, lark) {
     console.log(`Raft 已回执 ${view.receiptId}。试点编号 ${view.deliveryId}。`);
     try { await lark.showReceipt(view.messageId, view.card); }
     catch { console.log('飞书卡面更新未确认。可用 reconcile 补卡面。'); }
+  } else if (view.state === 'awaiting_send') {
+    console.log('已保存首次选择，暂时无法读到 Raft 原讨论，尚未发送。恢复后在同一目录重新运行 run。');
   } else if (view.state === 'pending') {
     console.log(`已保存首次选择。Raft 未确认，试点编号 ${view.deliveryId}。可用 reconcile 查询。`);
   } else {
@@ -87,16 +89,17 @@ async function main(args) {
     const pilot = new ThreadPilot({ path: join(directory, 'pilot.sqlite'), config, raft, lark });
     try {
       if (command === 'reconcile') return await show(await pilot.reconcile(), lark);
+      const resumed = await pilot.resume();
+      if (['awaiting_send', 'pending', 'confirmed'].includes(resumed.state)) return await show(resumed, lark);
       const listener = lark.listen();
       try {
         await listener.ready();
         const delivery = await pilot.deliver();
-        if (['confirmed', 'pending'].includes(delivery.state)) return await show(await pilot.reconcile(), lark);
         if (delivery.state !== 'delivered') throw new Error('飞书投递未确认。请核原私聊，保留同一试点目录。');
         console.log('飞书卡已投递。请打开机器人私聊，点一个选项。');
         for await (const event of listener.events()) {
           const result = await pilot.click(event);
-          if (['pending', 'confirmed'].includes(result.state)) return await show(result, lark);
+          if (['awaiting_send', 'pending', 'confirmed'].includes(result.state)) return await show(result, lark);
         }
         console.log('监听窗口结束。可用同一目录重开监听，同一张卡会保留。');
       } finally {
