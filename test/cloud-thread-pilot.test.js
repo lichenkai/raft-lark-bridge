@@ -173,6 +173,7 @@ test('Raft SDK uses exact thread and same v2 endpoint for submit and read-only r
   let joined = true;
   let sendAccepted = true;
   let historyAvailable = true;
+  let freshnessHold = null;
   const adapter = makeThreadRaft(config, 'sk_agent_synthetic', async (input, request) => {
     const url = new URL(input);
     assert.equal(url.origin, 'https://api.raft.build');
@@ -199,6 +200,7 @@ test('Raft SDK uses exact thread and same v2 endpoint for submit and read-only r
         calls.push(body);
         if (body.reconcileOnly) return Response.json({ ok: true, state: 'committed', messageId: receiptId,
           reconciliation: true, receiptComplete: false });
+        if (freshnessHold && !body.sendDraft) return Response.json({ ok: true, state: 'held', ...freshnessHold });
         return sendAccepted
           ? Response.json({ ok: true, state: 'sent', messageId: receiptId })
           : Response.json({ error: 'unavailable' }, { status: 503 });
@@ -225,10 +227,18 @@ test('Raft SDK uses exact thread and same v2 endpoint for submit and read-only r
   assert.equal(beforeSendCalls, 2);
   assert.equal(await adapter.reconcile(request), receiptId);
   assert.deepEqual(calls[0], { ...request, content: 'synthetic choice', mentions: [], seenUpToSeq: 30,
-    freshnessContextMode: 'withheld' });
+    freshnessContextMode: 'inline' });
   assert.deepEqual(calls[2], { ...request, reconcileOnly: true });
   await assert.rejects(adapter.post({ ...request, target: '#elsewhere:12345678' }), /目标/);
   assert.equal(calls.length, 3);
+  sendAccepted = true;
+  freshnessHold = { subtype: 'freshness', available_actions: ['check_messages', 'send_draft', 'send_anyway'] };
+  assert.equal(await adapter.post({ ...request, content: 'synthetic choice', beforeSend }), receiptId);
+  assert.equal(beforeSendCalls, 3);
+  assert.deepEqual(calls[4], { ...calls[3], sendDraft: true, continueAnyway: true });
+  freshnessHold = { subtype: 'freshness', available_actions: ['check_messages', 'send_draft'] };
+  assert.equal(await adapter.post({ ...request, content: 'synthetic choice', beforeSend }), null);
+  assert.equal(calls.length, 6);
 });
 
 test('Lark bot calls pin the chosen profile, and a fast event is buffered from the readiness marker', async (t) => {

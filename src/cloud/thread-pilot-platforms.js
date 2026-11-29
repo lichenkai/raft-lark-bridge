@@ -41,8 +41,16 @@ export function makeThreadRaft(config, credential, fetcher = fetch) {
       const page = await agent.messages.read({ target, limit: 20 });
       if (!page.ok || page.data.target !== target || !beforeSend()) return null;
       const seen = page.data.modelSeenUpToSeq;
-      const reply = await api.messages.sendV2({ target, idempotencyKey, content, mentions: [],
-        ...(seen === null ? {} : { seenUpToSeq: seen }), freshnessContextMode: 'withheld' });
+      const request = { target, idempotencyKey, content, mentions: [],
+        ...(seen === null ? {} : { seenUpToSeq: seen }), freshnessContextMode: 'inline' };
+      const reply = await api.messages.sendV2(request);
+      const hold = reply.ok && reply.data.state === 'held' ? reply.data : null;
+      if (hold?.subtype === 'freshness' && hold.available_actions?.includes('send_draft')
+        && hold.available_actions.includes('send_anyway')) {
+        // This receipt depends only on the bound card and saved choice. Raft
+        // explicitly held it before delivery and allows the same draft to go.
+        return postedReceipt(await api.messages.sendV2({ ...request, sendDraft: true, continueAnyway: true }));
+      }
       return postedReceipt(reply);
     },
     async reconcile({ target, idempotencyKey }) {
